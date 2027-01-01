@@ -32,6 +32,17 @@ struct Message: Codable, Identifiable, Equatable {
     var fixedMinute: Int? = nil
     var sound: String? = nil
     var enabled = true
+    // الحقلين الجايين انضافوا بعد أول نسخة، فلازم يبقون اختياريين عشان الرسائل المحفوظة قبل تنقرأ
+    var repeatCount: Int? = nil
+    var days: [Int]? = nil
+
+    /// كم مرة مضمونة في اليوم. صفر يعني تطلع حسب الدور
+    var times: Int { max(0, repeatCount ?? 0) }
+
+    func allowed(on weekday: Int) -> Bool {
+        guard let days = days else { return true }
+        return days.contains(weekday)
+    }
 }
 
 struct CustomSound: Codable, Identifiable, Equatable {
@@ -50,12 +61,69 @@ struct Prefs: Codable, Equatable {
     var shuffle = true
     var sound = "soft"
     var customSounds: [CustomSound] = []
+    // اللي تحت انضاف بعد أول نسخة، فيبقى اختياري عشان الإعدادات المحفوظة قبل تنقرأ
+    var sleepOn: Bool? = nil
+    var wakeMode: String? = nil
+    var wakeMinute: Int? = nil
+    var sleepUntil: Date? = nil
+    var swipePages: Bool? = nil
+    var reversePages: Bool? = nil
+}
+
+struct TaskItem: Codable, Identifiable, Equatable {
+    var id = UUID()
+    var title: String
+    /// كل كم دقيقة يذكّر. صفر يعني بدون تذكير
+    var remind = 60
+    var daily = false
+    /// رقم اليوم اللي خلصت فيه
+    var doneDay: Int? = nil
+}
+
+enum BlockKind: String, Codable {
+    case text, heading, bullet, check
+}
+
+struct NoteBlock: Codable, Identifiable, Equatable {
+    var id = UUID()
+    var kind: BlockKind = .text
+    var text = ""
+    var bold = false
+    var done = false
+}
+
+struct Note: Codable, Identifiable, Equatable {
+    var id = UUID()
+    var title = ""
+    var blocks: [NoteBlock] = [NoteBlock()]
+    var pinned = false
+    var updated = Date()
+
+    var isEmpty: Bool {
+        if !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return false }
+        return blocks.allSatisfy { $0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+    }
+
+    var preview: String {
+        for block in blocks {
+            let line = block.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !line.isEmpty { return line }
+        }
+        return "بدون نص"
+    }
 }
 
 struct Planned: Identifiable {
     let id = UUID()
     let date: Date
     let message: Message
+}
+
+/// تذكير واحد يجمع كل المهام اللي وقتها نفس الدقيقة
+struct Reminder: Identifiable {
+    let id = UUID()
+    let date: Date
+    let tasks: [TaskItem]
 }
 
 private struct Seed: Decodable {
@@ -73,34 +141,35 @@ final class NotifyDelegate: NSObject, UNUserNotificationCenterDelegate {
 
 @MainActor
 final class Store: ObservableObject {
+    static let shared = Store()
+
     @Published var settings: Prefs {
         didSet { if settings != oldValue { changed() } }
     }
     @Published var messages: [Message] {
         didSet { if messages != oldValue { changed() } }
     }
+    @Published var tasks: [TaskItem] {
+        didSet { if tasks != oldValue { changed() } }
+    }
+    @Published var notes: [Note] {
+        didSet { if notes != oldValue { write(notes, "notes") } }
+    }
     @Published var upcoming: [Planned] = []
+    @Published var reminders: [Reminder] = []
     @Published var permission: UNAuthorizationStatus = .notDetermined
 
+    var wentBackground = false
     private var pending: Task<Void, Never>?
     private var player: AVAudioPlayer?
 
     static let builtInSounds = ["soft", "bell", "pulse", "default", "none"]
 
     init() {
-        let defaults = UserDefaults.standard
-        if let data = defaults.data(forKey: "settings"),
-           let saved = try? JSONDecoder().decode(Prefs.self, from: data) {
-            settings = saved
-        } else {
-            settings = Prefs()
-        }
-        if let data = defaults.data(forKey: "messages"),
-           let saved = try? JSONDecoder().decode([Message].self, from: data) {
-            messages = saved
-        } else {
-            messages = Store.seedMessages()
-        }
+        settings = Store.read(Prefs.self, "settings") ?? Prefs()
+        messages = Store.read([Message].self, "messages") ?? Store.seedMessages()
+        tasks = Store.read([TaskItem].self, "tasks") ?? []
+        notes = Store.read([Note].self, "notes") ?? []
     }
 
     private static func seedMessages() -> [Message] {
@@ -121,10 +190,21 @@ final class Store: ObservableObject {
 
     // MARK: الحفظ
 
+    private static func read<T: Decodable>(_ type: T.Type, _ key: String) -> T? {
+        guard let data = UserDefaults.standard.data(forKey: key) else { return nil }
+        return try? JSONDecoder().decode(type, from: data)
+    }
+
+    private func write<T: Encodable>(_ value: T, _ key: String) {
+        if let data = try? JSONEncoder().encode(value) {
+            UserDefaults.standard.set(data, forKey: key)
+        }
+    }
+
     private func changed() {
-        let defaults = UserDefaults.standard
-        if let data = try? JSONEncoder().encode(settings) { defaults.set(data, forKey: "settings") }
-        if let data = try? JSONEncoder().encode(messages) { defaults.set(data, forKey: "messages") }
+        write(settings, "settings")
+        write(messages, "messages")
+        write(tasks, "tasks")
         pending?.cancel()
         pending = Task {
             try? await Task.sleep(nanoseconds: 400_000_000)
@@ -153,123 +233,130 @@ final class Store: ObservableObject {
         }
     }
 
-    // MARK: الجدولة
+    // MARK: وضع النوم
 
-    /// أوقات اليوم بالدقايق من نص الليل
-    var dayTimes: [Int] {
-        var out: [Int] = []
-        var minute = settings.start
-        let end = max(settings.end, settings.start)
-        let step = max(5, settings.interval)
-        while out.count < settings.count && minute <= end {
-            out.append(minute)
-            minute += step
-        }
-        return out
-    }
+    var sleeping: Bool { settings.sleepOn ?? false }
+    var wakeMode: String { settings.wakeMode ?? "time" }
+    var wakeMinute: Int { settings.wakeMinute ?? settings.start }
 
-    func todayProgress(now: Date) -> (done: Int, total: Int) {
+    func nextWake(minute: Int, from now: Date = Date()) -> Date {
         let cal = Calendar.current
-        guard settings.active, settings.days.contains(cal.component(.weekday, from: now)) else { return (0, 0) }
-        let parts = cal.dateComponents([.hour, .minute], from: now)
-        let nowMinute = (parts.hour ?? 0) * 60 + (parts.minute ?? 0)
-        let times = dayTimes
-        return (times.filter { $0 <= nowMinute }.count, times.count)
+        let today = cal.date(bySettingHour: minute / 60, minute: minute % 60, second: 0, of: now) ?? now
+        if today > now { return today }
+        return cal.date(byAdding: .day, value: 1, to: today) ?? today
     }
 
-    private func buildPlan(from now: Date, limit: Int) -> [Planned] {
-        let cal = Calendar.current
-        let active = messages.filter { $0.enabled }
-        let pool = active.filter { $0.fixedMinute == nil }
-        let fixed = active.filter { $0.fixedMinute != nil }
-        if pool.isEmpty && fixed.isEmpty { return [] }
+    func setSleep(_ on: Bool) {
+        var next = settings
+        next.sleepOn = on
+        next.sleepUntil = on ? nextWake(minute: wakeMinute) : nil
+        settings = next
+    }
 
-        let times = dayTimes
-        var decks: [Slot: [Message]] = [:]
-        var plan: [Planned] = []
-        let today = cal.startOfDay(for: now)
+    func setWake(mode: String) {
+        var next = settings
+        next.wakeMode = mode
+        settings = next
+    }
 
-        for offset in 0..<60 {
-            if plan.count >= limit { break }
-            guard let day = cal.date(byAdding: .day, value: offset, to: today) else { break }
-            if !settings.days.contains(cal.component(.weekday, from: day)) { continue }
-            let dayNumber = Int(day.timeIntervalSinceReferenceDate / 86400)
+    func setWake(minute: Int) {
+        var next = settings
+        next.wakeMinute = minute
+        if sleeping { next.sleepUntil = nextWake(minute: minute) }
+        settings = next
+    }
 
-            var entries: [(minute: Int, index: Int, fixed: Message?)] = []
-            for (index, minute) in times.enumerated() {
-                entries.append((minute: minute, index: index, fixed: nil))
-            }
-            for message in fixed {
-                entries.append((minute: message.fixedMinute ?? 0, index: 0, fixed: message))
-            }
-            entries.sort { $0.minute < $1.minute }
-
-            for entry in entries {
-                if plan.count >= limit { break }
-                guard let date = cal.date(bySettingHour: entry.minute / 60, minute: entry.minute % 60, second: 0, of: day),
-                      date > now else { continue }
-                if let message = entry.fixed {
-                    plan.append(Planned(date: date, message: message))
-                    continue
-                }
-                if pool.isEmpty { continue }
-                let slot = Slot.at(entry.minute)
-                var candidates = pool.filter { $0.slot == .anytime || $0.slot == slot }
-                if candidates.isEmpty { candidates = pool }
-
-                if settings.shuffle {
-                    var deck = decks[slot] ?? []
-                    if deck.isEmpty { deck = candidates.shuffled() }
-                    plan.append(Planned(date: date, message: deck.removeFirst()))
-                    decks[slot] = deck
-                } else {
-                    let position = dayNumber * max(1, times.count) + entry.index
-                    plan.append(Planned(date: date, message: candidates[position % candidates.count]))
-                }
-            }
+    /// ينادى أول ما ينفتح التطبيق: يطفي وضع النوم إذا جاء وقته
+    func wakeIfDue(returned: Bool) {
+        guard sleeping else { return }
+        if wakeMode == "time" {
+            if let until = settings.sleepUntil, Date() >= until { setSleep(false) }
+        } else if wakeMode == "open" && returned {
+            setSleep(false)
         }
-        return plan
     }
 
-    /// الآيفون يسمح بـ64 إشعار مجدول، فنجدول 60 ونجدد كل ما انفتح التطبيق
-    func reschedule() {
-        let center = UNUserNotificationCenter.current()
-        center.removeAllPendingNotificationRequests()
-        guard settings.active else {
-            upcoming = []
+    /// من متى تبدأ الجدولة. nil يعني لا تجدول شيء
+    func planStart(_ now: Date) -> Date? {
+        if !settings.active { return nil }
+        if !sleeping { return now }
+        if wakeMode == "time", let until = settings.sleepUntil { return max(now, until) }
+        return nil
+    }
+
+    // MARK: المهام
+
+    func isDone(_ task: TaskItem, on date: Date = Date()) -> Bool {
+        task.doneDay == dayNumber(date)
+    }
+
+    func addTask(_ title: String) {
+        let clean = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        if clean.isEmpty { return }
+        tasks.append(TaskItem(title: clean))
+    }
+
+    func updateTask(_ id: UUID, _ edit: (inout TaskItem) -> Void) {
+        guard let index = tasks.firstIndex(where: { $0.id == id }) else { return }
+        var copy = tasks[index]
+        edit(&copy)
+        tasks[index] = copy
+    }
+
+    func toggleDone(_ id: UUID) {
+        let today = dayNumber(Date())
+        updateTask(id) { item in
+            item.doneDay = (item.doneDay == today) ? nil : today
+        }
+    }
+
+    func removeTask(_ id: UUID) {
+        tasks.removeAll { $0.id == id }
+    }
+
+    /// أول ما يبدأ يوم جديد: المهام المنتهية اللي ما تتكرر تنشال
+    func rollDay() {
+        let today = dayNumber(Date())
+        let kept = tasks.filter { $0.daily || $0.doneDay == nil || $0.doneDay == today }
+        if kept.count != tasks.count { tasks = kept }
+    }
+
+    // MARK: الملاحظات
+
+    func saveNote(_ note: Note) {
+        guard let index = notes.firstIndex(where: { $0.id == note.id }) else {
+            notes.insert(note, at: 0)
             return
         }
-        let plan = buildPlan(from: Date(), limit: 60)
-        let cal = Calendar.current
-        for item in plan {
-            let content = UNMutableNotificationContent()
-            content.title = item.message.title
-            content.body = item.message.body
-            content.sound = notificationSound(item.message.sound ?? settings.sound)
-            let parts = cal.dateComponents([.year, .month, .day, .hour, .minute], from: item.date)
-            let trigger = UNCalendarNotificationTrigger(dateMatching: parts, repeats: false)
-            center.add(UNNotificationRequest(identifier: item.id.uuidString, content: content, trigger: trigger))
-        }
-        if plan.count == 60, let last = plan.last {
-            let content = UNMutableNotificationContent()
-            content.title = "افتح دفعة"
-            content.body = "خلصت الرسائل المجدولة. افتح التطبيق مرة وتتجدد."
-            content.sound = notificationSound(settings.sound)
-            let parts = cal.dateComponents([.year, .month, .day, .hour, .minute], from: last.date.addingTimeInterval(3600))
-            let trigger = UNCalendarNotificationTrigger(dateMatching: parts, repeats: false)
-            center.add(UNNotificationRequest(identifier: "renew", content: content, trigger: trigger))
-        }
-        upcoming = plan
+        if notes[index] == note { return }
+        var copy = note
+        copy.updated = Date()
+        notes[index] = copy
     }
 
-    func sendTest() {
-        let source = upcoming.first?.message ?? messages.first { $0.enabled }
-        let content = UNMutableNotificationContent()
-        content.title = source?.title ?? "دفعة"
-        content.body = source?.body ?? "هذا إشعار تجربة."
-        content.sound = notificationSound(source?.sound ?? settings.sound)
-        let trigger = UNTimeIntervalNotificationTrigger(timeInterval: 3, repeats: false)
-        UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: "test", content: content, trigger: trigger))
+    func removeNote(_ id: UUID) {
+        notes.removeAll { $0.id == id }
+    }
+
+    func togglePin(_ id: UUID) {
+        guard let index = notes.firstIndex(where: { $0.id == id }) else { return }
+        notes[index].pinned.toggle()
+    }
+
+    func moveNotes(pinned: Bool, from: IndexSet, to: Int) {
+        var top = notes.filter { $0.pinned }
+        var rest = notes.filter { !$0.pinned }
+        if pinned {
+            top.move(fromOffsets: from, toOffset: to)
+        } else {
+            rest.move(fromOffsets: from, toOffset: to)
+        }
+        notes = top + rest
+    }
+
+    func dropEmptyNotes() {
+        let kept = notes.filter { !$0.isEmpty }
+        if kept.count != notes.count { notes = kept }
     }
 
     // MARK: الأصوات
@@ -296,7 +383,7 @@ final class Store: ObservableObject {
             .appendingPathComponent("Sounds", isDirectory: true)
     }
 
-    private func notificationSound(_ id: String) -> UNNotificationSound? {
+    func notificationSound(_ id: String) -> UNNotificationSound? {
         if id == "none" { return nil }
         if id == "default" { return UNNotificationSound.default }
         let file = id.hasPrefix("custom:") ? String(id.dropFirst(7)) : id + ".wav"
@@ -371,6 +458,11 @@ final class Store: ObservableObject {
 
 // MARK: نصوص الوقت
 
+/// رقم اليوم المحلي، عشان نعرف المهمة خلصت اليوم ولا قبل
+func dayNumber(_ date: Date) -> Int {
+    Calendar.current.ordinality(of: .day, in: .era, for: date) ?? 0
+}
+
 func clockText(_ minute: Int) -> String {
     let hour = minute / 60
     let rest = minute % 60
@@ -389,6 +481,16 @@ func intervalText(_ minutes: Int) -> String {
     if minutes == 120 { return "ساعتين" }
     if minutes % 60 == 0 { return "\(minutes / 60) ساعات" }
     return "\(minutes / 60) س و\(minutes % 60) د"
+}
+
+func stampText(_ date: Date) -> String {
+    let cal = Calendar.current
+    if cal.isDateInToday(date) { return "اليوم " + clockText(date) }
+    if cal.isDateInYesterday(date) { return "أمس" }
+    let formatter = DateFormatter()
+    formatter.locale = Locale(identifier: "ar-u-nu-latn")
+    formatter.dateFormat = "d MMMM"
+    return formatter.string(from: date)
 }
 
 func relativeText(_ date: Date, from now: Date) -> String {
