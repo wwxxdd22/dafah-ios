@@ -3,6 +3,8 @@ name: Build IPA
 on:
   push:
     branches: [main]
+    paths:
+      - dafah-ios/BUILD
   workflow_dispatch:
 
 permissions:
@@ -19,20 +21,46 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Restore XcodeGen
+        id: xg
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/xcodegen
+          key: xcodegen-intel-v1
+
       - name: Install XcodeGen
-        run: brew install xcodegen
+        if: steps.xg.outputs.cache-hit != 'true'
+        run: |
+          brew install xcodegen
+          mkdir -p ~/xcodegen
+          cp -R "$(brew --prefix xcodegen)/." ~/xcodegen/
+
+      - name: Save XcodeGen
+        if: steps.xg.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ~/xcodegen
+          key: xcodegen-intel-v1
 
       - name: Generate project
-        run: xcodegen generate
+        run: ~/xcodegen/bin/xcodegen generate 2>&1 | tee gen.log
 
       - name: Build without signing
         run: |
-          set -o pipefail
           xcodebuild -project Dafah.xcodeproj -target Dafah -configuration Release -sdk iphoneos \
             SYMROOT="$PWD/build" \
             CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
-            build 2>&1 | tee build.log | grep -E "error:|warning: unre|BUILD|\*\*" || true
-          grep -q "BUILD SUCCEEDED" build.log || { echo "---- errors ----"; grep -E "error:" build.log | sort -u | head -60; exit 1; }
+            build > build.log 2>&1 || true
+          if grep -q "BUILD SUCCEEDED" build.log; then
+            echo "OK" > status.txt
+          else
+            echo "FAILED" > status.txt
+            grep -E "error:" build.log | sed -E 's#^.*/Dafah/##' | sort -u | head -200 >> status.txt
+            echo "---- tail ----" >> status.txt
+            tail -25 build.log >> status.txt
+            cat status.txt
+            exit 1
+          fi
 
       - name: Package IPA
         run: |
@@ -49,3 +77,18 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: gh release create "build-${{ github.run_number }}" Dafah.ipa --title "Dafah build ${{ github.run_number }}" --notes "Unsigned IPA. Sign it before installing."
+
+      - name: Report
+        if: always()
+        run: |
+          if [ ! -f status.txt ]; then
+            echo "FAILED before build" > status.txt
+            tail -30 gen.log >> status.txt 2>/dev/null || true
+          fi
+          D=$(mktemp -d)
+          { echo "run ${{ github.run_number }} build $(cat BUILD 2>/dev/null)"; cat status.txt; } > "$D/status.txt"
+          cd "$D"
+          git init -q
+          git add status.txt
+          git -c user.name=ci -c user.email=ci@users.noreply.github.com commit -qm "run ${{ github.run_number }}"
+          git push -qf "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git" HEAD:refs/heads/ci
