@@ -48,7 +48,7 @@ jobs:
       - name: Build without signing
         run: |
           xcodebuild -project Dafah.xcodeproj -target Dafah -configuration Release -sdk iphoneos \
-            SYMROOT="$PWD/build" \
+            SYMROOT="$PWD/out" \
             CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
             build > build.log 2>&1 || true
           if grep -q "BUILD SUCCEEDED" build.log; then
@@ -65,7 +65,7 @@ jobs:
       - name: Package IPA
         run: |
           mkdir Payload
-          cp -R build/Release-iphoneos/Dafah.app Payload/
+          cp -R out/Release-iphoneos/Dafah.app Payload/
           zip -qry Dafah.ipa Payload
 
       - uses: actions/upload-artifact@v4
